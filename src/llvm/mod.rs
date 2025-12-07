@@ -2,24 +2,17 @@ mod di;
 mod iter;
 mod types;
 
-use std::{
-    borrow::Cow,
-    collections::HashSet,
-    ffi::{CStr, CString},
-    os::raw::c_char,
-    ptr, slice, str,
-};
-
 pub(crate) use di::DISanitizer;
 use iter::{IterModuleFunctions as _, IterModuleGlobalAliases as _, IterModuleGlobals as _};
 use llvm_sys::{
     LLVMAttributeFunctionIndex, LLVMLinkage, LLVMVisibility,
     bit_reader::LLVMParseBitcodeInContext2,
     core::{
-        LLVMCreateMemoryBufferWithMemoryRange, LLVMDisposeMemoryBuffer, LLVMDisposeMessage,
-        LLVMGetEnumAttributeKindForName, LLVMGetMDString, LLVMGetModuleInlineAsm, LLVMGetTarget,
-        LLVMGetValueName2, LLVMRemoveEnumAttributeAtIndex, LLVMSetLinkage, LLVMSetModuleInlineAsm2,
-        LLVMSetVisibility,
+        LLVMCountBasicBlocks, LLVMCreateMemoryBufferWithMemoryRange,
+        LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMGetEnumAttributeKindForName,
+        LLVMGetMDString, LLVMGetModuleInlineAsm, LLVMGetTarget, LLVMGetValueName2, LLVMIsAFunction,
+        LLVMIsAGlobalVariable, LLVMIsDeclaration, LLVMRemoveEnumAttributeAtIndex, LLVMSetLinkage,
+        LLVMSetModuleInlineAsm2, LLVMSetSection, LLVMSetVisibility,
     },
     error::{
         LLVMDisposeErrorMessage, LLVMGetErrorMessage, LLVMGetErrorTypeId, LLVMGetStringErrorTypeId,
@@ -41,7 +34,14 @@ use llvm_sys::{
         LLVMCreatePassBuilderOptions, LLVMDisposePassBuilderOptions, LLVMRunPasses,
     },
 };
-use tracing::{debug, error};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    ffi::{CStr, CString},
+    os::raw::c_char,
+    ptr, slice, str,
+};
+use tracing::{debug, error, info};
 pub(crate) use types::{
     context::{InstalledDiagnosticHandler, LLVMContext},
     memory_buffer::MemoryBuffer,
@@ -261,6 +261,42 @@ pub(crate) fn internalize(
     export_symbols: &HashSet<Cow<'_, [u8]>>,
 ) {
     if !name.starts_with(b"llvm.") && !export_symbols.contains(name) {
+        if unsafe { !LLVMIsAFunction(value).is_null() } {
+            let num_blocks = unsafe { LLVMCountBasicBlocks(value) };
+            if num_blocks == 0 {
+                unsafe { LLVMSetSection(value, c".ksyms".as_ptr()) };
+                unsafe { LLVMSetLinkage(value, LLVMLinkage::LLVMExternalLinkage) };
+                unsafe { LLVMSetVisibility(value, LLVMVisibility::LLVMDefaultVisibility) };
+
+                info!(
+                    "not internalizing external function {}",
+                    str::from_utf8(name).unwrap_or("<invalid utf8>")
+                );
+                return;
+            }
+        }
+        if unsafe { !LLVMIsAGlobalVariable(value).is_null() }
+            && unsafe { LLVMIsDeclaration(value) != 0 }
+        {
+            unsafe { LLVMSetSection(value, c".ksyms".as_ptr()) };
+            unsafe {
+                LLVMSetLinkage(value, LLVMLinkage::LLVMExternalLinkage);
+            }
+            unsafe {
+                LLVMSetVisibility(value, LLVMVisibility::LLVMDefaultVisibility);
+            }
+            info!(
+                "not internalizing external global variable {}",
+                str::from_utf8(name).unwrap_or("<invalid utf8>")
+            );
+            return;
+        }
+
+        info!(
+            "internalizing \"{}\"...",
+            str::from_utf8(name).unwrap_or("<invalid utf8>")
+        );
+
         unsafe { LLVMSetLinkage(value, LLVMLinkage::LLVMInternalLinkage) };
         unsafe { LLVMSetVisibility(value, LLVMVisibility::LLVMDefaultVisibility) };
     }

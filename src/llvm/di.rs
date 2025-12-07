@@ -9,7 +9,7 @@ use std::{
 
 use gimli::{DW_TAG_pointer_type, DW_TAG_structure_type, DW_TAG_variant_part};
 use llvm_sys::{core::*, debuginfo::*, prelude::*};
-use tracing::{Level, span, trace, warn};
+use tracing::{Level, span, debug, trace, warn};
 
 use super::types::{
     di::DIType,
@@ -309,18 +309,29 @@ impl<'ctx> DISanitizer<'ctx> {
         export_symbols: &HashSet<Cow<'_, [u8]>>,
     ) -> HashMap<u64, LLVMMetadataRef> {
         let mut replace = HashMap::new();
+        const KFUNC_DI_PREFIX: &[u8] = b"0_bpf-linker_hack-";
+        const VOID_DI_NAME: &[u8] = b"1_bpf-linker_hack";
+        let mut kfunc_debug_info_workaround = HashMap::new();
 
         for mut function in self
             .module
             .functions_iter()
             .map(|value| unsafe { Function::from_value_ref(value) })
         {
-            if export_symbols.contains(function.name()) {
+            let mut function: Function = function;
+            if function.name() != VOID_DI_NAME &&
+                !function.name().starts_with(KFUNC_DI_PREFIX) &&
+                export_symbols.contains(function.name()) {
                 continue;
             }
 
             // Skip functions that don't have subprograms.
             let Some(mut subprogram) = function.subprogram(self.context) else {
+                let func_name = function.name().to_vec();
+                if let Some(new_program) = kfunc_debug_info_workaround.get(&func_name) {
+                    debug!("kfunc DI hack running on {:?}", function.name());
+                    function.set_subprogram(new_program);
+                }
                 continue;
             };
 
@@ -331,6 +342,80 @@ impl<'ctx> DISanitizer<'ctx> {
                 .linkage_name()
                 .map_or((ptr::null(), 0), |s| (s.as_ptr(), s.len()));
             let ty = subprogram.ty();
+
+            if function.name() == VOID_DI_NAME {
+                debug!("void* DI hack detected DI for 1_bpf-linker_hack");
+                // Now we know that ty is the type () -> void*
+                // First: get the type array (6th operand, found by trial-and-error)
+                let ty_array = unsafe { LLVMGetOperand(LLVMMetadataAsValue(self.context, ty), 5) };
+                if ty_array.is_null() {
+                    warn!("void* DI hack found no operand at expected index (first operand get)");
+                    continue;
+                }
+                // Then: get the first element of the array (return type)
+                let return_ty = unsafe { LLVMGetOperand(ty_array, 0) };
+                if return_ty.is_null() {
+                    warn!("void* DI hack found no operand at expected index (second operand get)");
+                    continue;
+                }
+
+                // base_ty is operand 5 (6th operand), found through trial and error
+                // Delete the base type!
+                unsafe { LLVMReplaceMDNodeOperandWith(return_ty, 5, ptr::null_mut()) };
+
+                unsafe { LLVMDeleteFunction(function.value_ref) };
+
+                continue;
+            }
+
+            if function.name().starts_with(KFUNC_DI_PREFIX) && !name.is_null() {
+                debug!("kfunc hack detected DI for {:?}", subprogram.name().unwrap());
+
+                let mut new_program = unsafe {
+                    // Note that the three booleans pack into DISP flags
+                    let new_program = LLVMDIBuilderCreateFunction(
+                        self.builder,
+                        subprogram.scope().unwrap(),
+                        name.cast(), // name
+                        name_len,
+                        name.cast(), // linkage_name is the same as the name
+                        name_len,
+                        subprogram.file(),
+                        subprogram.line(),
+                        ty,
+                        0, // Not local to unit
+                        0, // Declaration, not definition
+                        subprogram.line(),
+                        subprogram.type_flags(),
+                        1, // Is optimized
+                    );
+                    // Technically this must be called as part of the builder API, but effectively does
+                    // nothing because we don't add any variables through the builder API.
+                    LLVMDIBuilderFinalizeSubprogram(self.builder, new_program);
+
+                    DISubprogram::from_value_ref(LLVMMetadataAsValue(self.context, new_program))
+                };
+
+                // Do the same process as below.
+                if let Some(unit) = subprogram.unit() {
+                    new_program.set_unit(unit);
+                }
+
+                if let Some(retained_nodes) = subprogram.retained_nodes() {
+                    new_program.set_retained_nodes(retained_nodes);
+                }
+
+                let empty_node = unsafe { LLVMMDNodeInContext2(self.context, ptr::null_mut(), 0) };
+                subprogram.set_retained_nodes(empty_node);
+
+                _ = kfunc_debug_info_workaround.insert(
+                    subprogram.name().unwrap().to_vec(),
+                    new_program
+                );
+
+                unsafe { LLVMDeleteFunction(function.value_ref) };
+                continue;
+            }
 
             // Create a new subprogram that has DISPFlagLocalToUnit set, so the BTF backend emits it
             // with linkage=static
